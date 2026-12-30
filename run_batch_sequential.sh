@@ -20,7 +20,10 @@
 #   --stream              Use streaming mode (default: false)
 #   --debug               Debug mode, only run first 10 cases
 #   --extra-body          Extra request body parameters (JSON format)
-#   --mm-model            MiniMax baseline model name (default: MiniMax-M2.5)
+#   --mm-model            MiniMax baseline model name (default: MiniMax-M4)
+#   --judge-api-key       Judge API Key for llm_judge cases (or env JUDGE_API_KEY)
+#   --judge-url           Judge API base URL (or env JUDGE_BASE_URL, default: https://api.minimax.io/v1)
+#   --judge-model         Judge model name (or env JUDGE_MODEL, default: MiniMax-M4)
 #=============================================================================
 
 echo "========================================="
@@ -44,8 +47,12 @@ EXTRA_HEADERS=""
 DIRECT_URL=""
 DIRECT_MODEL=""
 DIRECT_API_KEY=""
-MM_MODEL="MiniMax-M2.5"
+MM_MODEL="MiniMax-M4"
 LOOP_COUNT="10"
+NO_EXTRA_REPEATS=""
+CLI_JUDGE_URL=""
+CLI_JUDGE_KEY=""
+CLI_JUDGE_MODEL=""
 
 # Parse command line arguments
 echo "📋 Parsing command line arguments..."
@@ -65,6 +72,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --debug)
             DEBUG_MODE="true"
+            shift
+            ;;
+        --no-extra-repeats)
+            NO_EXTRA_REPEATS="true"
             shift
             ;;
         --extra-body)
@@ -93,6 +104,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --mm-model)
             MM_MODEL="$2"
+            shift 2
+            ;;
+        --judge-url|--judge-base-url)
+            CLI_JUDGE_URL="$2"
+            shift 2
+            ;;
+        --judge-api-key)
+            CLI_JUDGE_KEY="$2"
+            shift 2
+            ;;
+        --judge-model)
+            CLI_JUDGE_MODEL="$2"
             shift 2
             ;;
         *)
@@ -150,6 +173,21 @@ echo "  --loop: $LOOP_COUNT"
 echo "  --stream: ${STREAM_MODE:-false}"
 echo "  --debug: ${DEBUG_MODE:-false}"
 echo "  --mm-model: $MM_MODEL"
+
+if [ -n "$CLI_JUDGE_URL" ]; then
+    export JUDGE_BASE_URL="$CLI_JUDGE_URL"
+fi
+if [ -n "$CLI_JUDGE_KEY" ]; then
+    export JUDGE_API_KEY="$CLI_JUDGE_KEY"
+fi
+if [ -n "$CLI_JUDGE_MODEL" ]; then
+    export JUDGE_MODEL="$CLI_JUDGE_MODEL"
+fi
+if [ -n "$JUDGE_API_KEY" ]; then
+    echo "  --judge: enabled (model=${JUDGE_MODEL:-MiniMax-M4}, url=${JUDGE_BASE_URL:-https://api.minimax.io/v1})"
+else
+    echo "⚠️  Note: JUDGE_API_KEY is not set; llm_judge cases will be skipped. Set JUDGE_API_KEY (or pass --judge-api-key) to evaluate all 268 cases."
+fi
 
 # Set output directory
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -262,19 +300,21 @@ EOF
 EOF
     fi
     
-    # Copy test data
-    TEMP_JSONL="$MODULE_OUTPUT_DIR/test_data.jsonl"
-    SAMPLE_JSONL="$PROJECT_ROOT/sample.jsonl"
-    if [ -f "$SAMPLE_JSONL" ]; then
-        cp "$SAMPLE_JSONL" "$TEMP_JSONL"
+    # Copy test data from 3-suite cases/ directory
+    CASES_SRC_DIR="$PROJECT_ROOT/cases"
+    if [ -d "$CASES_SRC_DIR" ]; then
+        TEMP_CASES="$MODULE_OUTPUT_DIR/cases"
+        rm -rf "$TEMP_CASES"
+        cp -r "$CASES_SRC_DIR" "$TEMP_CASES"
+        VERIFY_TARGET="$TEMP_CASES"
     else
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ⚠️  sample.jsonl not found"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ⚠️  cases/ directory not found"
         ALL_LOOPS_RESULTS+=("LOOP_${LOOP_NUM}:FAILED")
         continue
     fi
     
     # Build verification command arguments
-    VERIFY_ARGS="$TEMP_JSONL --provider-file $TEMP_PROVIDER --output-dir $MODULE_OUTPUT_DIR --parallel-providers 1 --max-workers $MAX_WORKERS"
+    VERIFY_ARGS="$VERIFY_TARGET --provider-file $TEMP_PROVIDER --output-dir $MODULE_OUTPUT_DIR --parallel-providers 1 --max-workers $MAX_WORKERS"
     if [ "$STREAM_MODE" = "true" ]; then
         VERIFY_ARGS="$VERIFY_ARGS --stream"
     fi
@@ -342,6 +382,40 @@ if [ $SUCCESSFUL_LOOPS -eq 0 ]; then
 fi
 
 # ========================================
+# Phase 2: Per-Case Extra Repeats (10 / 30 / 50 Tiers)
+# ========================================
+
+EXTRA_CASES_TARGET=""
+if [ -d "$PROJECT_ROOT/cases" ]; then
+    EXTRA_CASES_TARGET="$PROJECT_ROOT/cases"
+fi
+
+if [ "$DEBUG_MODE" != "true" ] && [ "$NO_EXTRA_REPEATS" != "true" ] && [ "$LOOP_COUNT" -ge 10 ] && [ -n "$EXTRA_CASES_TARGET" ]; then
+    FIRST_PROVIDER_JSON="$OUTPUT_BASE_DIR/loop_01/${MODULE}/provider.json"
+    if [ -f "$FIRST_PROVIDER_JSON" ]; then
+        echo ""
+        echo "=========================================="
+        echo "🔁 Running Per-Case Extra Repeats (eval.repeat > $LOOP_COUNT)"
+        echo "=========================================="
+        EXTRA_LOG="$OUTPUT_BASE_DIR/extra_repeats.log"
+        EXTRA_ARGS="$EXTRA_CASES_TARGET --provider-file $FIRST_PROVIDER_JSON --output-dir $OUTPUT_BASE_DIR --run-extra-repeats --base-loops $LOOP_COUNT --incremental --parallel-providers 1 --max-workers $MAX_WORKERS"
+        if [ "$STREAM_MODE" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --stream"
+        fi
+        if [ -n "$EXTRA_BODY" ]; then
+            $BASE_CMD "$SCRIPT_DIR/scripts/batch_verify.py" $EXTRA_ARGS --extra-body "$EXTRA_BODY" >> "$EXTRA_LOG" 2>&1
+        else
+            $BASE_CMD "$SCRIPT_DIR/scripts/batch_verify.py" $EXTRA_ARGS >> "$EXTRA_LOG" 2>&1
+        fi
+        if [ $? -eq 0 ]; then
+            echo "✅ Extra repeats completed"
+        else
+            echo "⚠️  Extra repeats exited with non-zero code (see $EXTRA_LOG)"
+        fi
+    fi
+fi
+
+# ========================================
 # Collect Metrics
 # ========================================
 
@@ -405,8 +479,7 @@ if [ -d "$BASELINE_DIR" ]; then
     fi
     
     if [ $? -eq 0 ]; then
-        echo "✅ Baseline comparison completed"
-        METRICS_REPORT="$COMPARISON_REPORT"
+        echo "✅ Baseline comparison completed: $COMPARISON_REPORT"
     fi
 else
     echo ""
@@ -428,7 +501,14 @@ echo "  - Total loops: $LOOP_COUNT"
 echo "  - Successful loops: $SUCCESSFUL_LOOPS"
 echo "  - Failed loops: $((LOOP_COUNT - SUCCESSFUL_LOOPS))"
 echo "  - Metrics report: $METRICS_REPORT"
+if [ -f "$COMPARISON_REPORT" ]; then
+    echo "  - Comparison report: $COMPARISON_REPORT"
+fi
 echo ""
 echo "💡 View metrics:"
-echo "   cat $METRICS_REPORT | jq '.summary'"
+if [ -f "$COMPARISON_REPORT" ]; then
+    echo "   cat $COMPARISON_REPORT | jq '.average_metrics'"
+else
+    echo "   cat $METRICS_REPORT | jq '.summary'"
+fi
 echo ""
